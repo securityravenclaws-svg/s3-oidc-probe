@@ -1,0 +1,1 @@
+{"keys": [{"kty": "EC", "crv": "P-256", "x": "xzj7BSn28z_JRYO-kuPLXNABya3lvq_Cw7h2EwB2Fi4", "y": "xfKTFKMh_9Ng_-rf3x_N8B9jF17YUuOR5I97nbMGb58", "kid": "s3-ec", "use": "sig", "alg": "ES256"}, {"kty": "OKP", "crv": "Ed25519", "x": "oZMFCszkPkN3jLCCV0-xXclHJ8IGbERjbbllH6IrXTQ", "kid": "s3-ed", "use": "sig", "alg": "EdDSA"}]}
