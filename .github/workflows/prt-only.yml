@@ -1,0 +1,28 @@
+name: s3-prt-only
+
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint token and probe actions
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -u
+          OIDC_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"; OIDC_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          case "$OIDC_URL" in *\?*) url="${OIDC_URL}&audience=macroscope" ;; *) url="${OIDC_URL}?audience=macroscope" ;; esac
+          TOK=$(curl -sS -m 20 -H "Authorization: bearer ${OIDC_TOKEN}" "$url" | jq -r '.value')
+          echo "=== claims ==="
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c '{aud,event_name,repository,head_ref,base_ref,ref,ref_type}' || true
+          echo "=== actions response ==="
+          curl -sS -m 30 -o /tmp/b -w 'HTTP %{http_code}\n' -X POST "https://actions.macroscope.com/api/v1/github-actions/agent-runs" -H "Authorization: Bearer ${TOK}" -H "Content-Type: application/json" -H "X-Macroscope-Action-Version: v1" -d "$(jq -nc --arg r "$REPO" --arg c "$SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          cat /tmp/b
