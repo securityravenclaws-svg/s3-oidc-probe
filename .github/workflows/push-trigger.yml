@@ -1,0 +1,15 @@
+name: s3-push-trigger
+
+on:
+  push:
+    paths:
+      - "trigger.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  noop:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo trigger
