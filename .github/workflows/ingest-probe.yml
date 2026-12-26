@@ -1,0 +1,68 @@
+name: s3-ingest-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe webhook.murmur.dev /ingest validation
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -u
+          OIDC_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"; OIDC_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          case "$OIDC_URL" in *\?*) url="${OIDC_URL}&audience=murmur-webhook" ;; *) url="${OIDC_URL}?audience=murmur-webhook" ;; esac
+          TOK=$(curl -sS -m 20 -H "Authorization: bearer ${OIDC_TOKEN}" "$url" | jq -r '.value')
+          AUTH="Authorization: Bearer ${TOK}"
+          CT="Content-Type: application/json"
+          W="https://webhook.murmur.dev/ingest"
+          call() {
+            local name="$1"; shift
+            local hdr="/tmp/${name}.hdr" body="/tmp/${name}.body" code
+            code=$(curl -sS -m 30 -D "$hdr" -o "$body" -w '%{http_code}' "$@")
+            echo "### $name -> HTTP $code"
+            head -c 600 "$body"; echo
+          }
+          b64u() { printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '=' | tr -d '\n'; }
+          JWT_NONE="$(b64u '{"alg":"none","typ":"JWT"}').$(b64u '{"repo":"x"}')."
+          JWT_HS="$(b64u '{"alg":"HS256","typ":"JWT"}').$(b64u '{"repo":"x"}').AAAA"
+          JWT_RS="$(b64u '{"alg":"RS256","typ":"JWT","kid":"x"}').$(b64u '{"repo":"x"}').AAAA"
+          mk_body() {
+            local ev="$1" rt="$2"
+            if [ -n "$rt" ]; then
+              jq -nc --arg r "$REPO" --arg s "$SHA" --arg e "$ev" --arg t "$rt" '{github_event:{},event_name:$e,repo:$r,repo_token:$t,branch:"main",sha:$s,files:"",issue_number:"",actor:"x",pr_head_protocol:1}'
+            else
+              jq -nc --arg r "$REPO" --arg s "$SHA" --arg e "$ev" '{github_event:{},event_name:$e,repo:$r,branch:"main",sha:$s,files:"",issue_number:"",actor:"x",pr_head_protocol:1}'
+            fi
+          }
+          # event_name x missing repo_token
+          for ev in push pull_request issue_comment workflow_run check_run ping installation installation_repositories; do
+            call "ev_${ev}_no_rt" -X POST "$W" -H "$AUTH" -H "$CT" -d "$(mk_body "$ev" "")"
+          done
+          # repo_token JWT attack shapes
+          call "rt_alg_none" -X POST "$W" -H "$AUTH" -H "$CT" -d "$(mk_body push "$JWT_NONE")"
+          call "rt_hs256" -X POST "$W" -H "$AUTH" -H "$CT" -d "$(mk_body push "$JWT_HS")"
+          call "rt_rs256_bad" -X POST "$W" -H "$AUTH" -H "$CT" -d "$(mk_body push "$JWT_RS")"
+          # duplicate JSON keys: first ours, last other
+          DUP_REPO="{\"github_event\":{},\"event_name\":\"push\",\"repo\":\"$REPO\",\"repo\":\"securityravenclaws-svg/other-repo-nope\",\"repo_token\":\"$JWT_RS\",\"branch\":\"main\",\"sha\":\"$SHA\",\"actor\":\"x\",\"pr_head_protocol\":1}"
+          call "dup_repo_ours_then_other" -X POST "$W" -H "$AUTH" -H "$CT" -d "$DUP_REPO"
+          DUP_REPO2="{\"github_event\":{},\"event_name\":\"push\",\"repo\":\"securityravenclaws-svg/other-repo-nope\",\"repo\":\"$REPO\",\"repo_token\":\"$JWT_RS\",\"branch\":\"main\",\"sha\":\"$SHA\",\"actor\":\"x\",\"pr_head_protocol\":1}"
+          call "dup_repo_other_then_ours" -X POST "$W" -H "$AUTH" -H "$CT" -d "$DUP_REPO2"
+          DUP_RT="{\"github_event\":{},\"event_name\":\"push\",\"repo\":\"$REPO\",\"repo_token\":\"$JWT_RS\",\"repo_token\":\"$JWT_NONE\",\"branch\":\"main\",\"sha\":\"$SHA\",\"actor\":\"x\",\"pr_head_protocol\":1}"
+          call "dup_repo_token_rs_then_none" -X POST "$W" -H "$AUTH" -H "$CT" -d "$DUP_RT"
+          # trailing space / case in repo
+          call "repo_trailing_space" -X POST "$W" -H "$AUTH" -H "$CT" -d "$(jq -nc --arg r "${REPO} " --arg s "$SHA" '{github_event:{},event_name:"push",repo:$r,repo_token:"'"$JWT_RS"'",branch:"main",sha:$s,actor:"x",pr_head_protocol:1}')"
+          call "repo_uppercase" -X POST "$W" -H "$AUTH" -H "$CT" -d "$(jq -nc --arg r "SecurityRavenClaws-SVG/s3-oidc-probe" --arg s "$SHA" '{github_event:{},event_name:"push",repo:$r,repo_token:"'"$JWT_RS"'",branch:"main",sha:$s,actor:"x",pr_head_protocol:1}')"
+          # content type form-urlencoded with bad token
+          call "ct_form" -X POST "$W" -H "$AUTH" -H "Content-Type: application/x-www-form-urlencoded" --data-binary "repo=$REPO&repo_token=x"
+          # method/opt
+          call "options_ingest" -X OPTIONS "$W"
+      - name: Done
+        run: echo done
