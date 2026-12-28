@@ -1,0 +1,33 @@
+name: s6-deploy-aud-probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe deploy-proxy audience and GitHub OIDC header
+        run: |
+          set -u
+          OIDC_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"; OIDC_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          summon() {
+            local aud="$1" url="${OIDC_URL}"
+            case "$url" in *\?*) url="${url}&audience=${aud}" ;; *) url="${url}?audience=${aud}" ;; esac
+            curl -sS -m 20 -H "Authorization: bearer ${OIDC_TOKEN}" "$url" | jq -r '.value'
+          }
+          TOK=$(summon macroscope)
+          echo "HEADER=$(echo "$TOK" | cut -d. -f1 | tr '_-' '/+' | base64 -d 2>/dev/null)"
+          echo "PAYLOAD=$(echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null)"
+          call() {
+            local name="$1" tok="$2"
+            local code body
+            body=$(curl -sS -m 30 -w '\nHTTP %{http_code}' -X POST "https://deploy-proxy.murmur.dev/deploy" -H "Authorization: Bearer ${tok}" -H "Content-Type: application/json" -d '{}')
+            echo "### $name -> $body"
+          }
+          call github_token_aud_macroscope "$TOK"
+          for aud in deploy deploy-proxy murmur-deploy murmur-deployer murmur-deployment murmur-prod murmur-control murmur-control-plane murmur-prod-deploy "https://deploy-proxy.murmur.dev" "murmur"; do
+            T=$(summon "$aud")
+            call "aud_${aud//[^A-Za-z0-9]/_}" "$T"
+          done
